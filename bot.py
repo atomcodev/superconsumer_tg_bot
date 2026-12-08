@@ -85,18 +85,20 @@ def session(u,a,i=0):
     with db: db.execute('INSERT OR REPLACE INTO sessions VALUES(?,?,?)',(u,a,i))
 def clear(u):
     with db: db.execute('DELETE FROM sessions WHERE actor=?',(u,))
+STATUS_LABEL={'PENDING':'Pending','APPROVED':'Approved','REJECTED':'Rejected','PAID':'Paid','REVIEW':'Paid — awaiting review'}
 def card(p):
-    return f"Payment #{p['id']} | {p['status']}\nRequester: @{username_of(p['owner'])}\nAddress: {p['address']}\nAmount: {p['amount']} {p['coin']}\nNetwork: {p['network']}\nReason: {p['reason']}" + (f"\nTXID: {p['tx']}" if p['tx'] else '')
+    return f"Payment #{p['id']} | {STATUS_LABEL.get(p['status'],p['status'])}\nRequester: @{username_of(p['owner'])}\nAddress: {p['address']}\nAmount: {p['amount']} {p['coin']}\nNetwork: {p['network']}\nReason: {p['reason']}" + (f"\nTXID: {p['tx']}" if p['tx'] else '')
 def btn(text,style=None): return KeyboardButton(text=text,style=style) if style else KeyboardButton(text=text)
 def ibtn(text,action,i,style=None): return InlineKeyboardButton(text=text,callback_data=f'{action}:{i}',style=style) if style else InlineKeyboardButton(text=text,callback_data=f'{action}:{i}')
 def menu_for(k):
-    rows={'USER':[[btn('New request','primary')],[btn('My requests')]],'BOSS':[[btn('Pending','primary'),btn('History')]],'MANAGER':[[btn('Approved','primary'),btn('History')],[btn('Users')],[btn('Add user','success'),btn('Remove user','danger')]]}[k]
+    rows={'USER':[[btn('New request','primary')],[btn('My requests')]],'BOSS':[[btn('Pending','primary'),btn('Review')],[btn('History')]],'MANAGER':[[btn('To pay','primary'),btn('History')],[btn('Users')],[btn('Add user','success'),btn('Remove user','danger')]]}[k]
     return ReplyKeyboardMarkup(keyboard=rows,resize_keyboard=True,is_persistent=True,input_field_placeholder='Choose an action')
 def entry_for(placeholder): return ReplyKeyboardMarkup(keyboard=[[btn('Cancel','danger')]],resize_keyboard=True,is_persistent=True,input_field_placeholder=placeholder[:64])
 def keys(p,u):
     i=p['id']; s=p['status']; k=role(u)
     if k=='BOSS' and s=='PENDING': return InlineKeyboardMarkup(inline_keyboard=[[ibtn('Approve','approve',i,'success'),ibtn('Reject','reject',i,'danger')],[ibtn('Message requester','message',i,'primary')]])
-    if k=='MANAGER' and s=='APPROVED': return InlineKeyboardMarkup(inline_keyboard=[[ibtn('Mark as paid','paid',i,'success')]])
+    if k=='BOSS' and s=='REVIEW': return InlineKeyboardMarkup(inline_keyboard=[[ibtn('Confirm','confirm',i,'success')]])
+    if k=='MANAGER' and s in ('PENDING','APPROVED'): return InlineKeyboardMarkup(inline_keyboard=[[ibtn('Mark as paid','paid',i,'success')]])
     if u==p['owner'] and s=='PENDING': return InlineKeyboardMarkup(inline_keyboard=[[ibtn('Message boss','reply',i,'primary')]])
 async def send(u,p):
     try: await bot.send_message(u,card(p),reply_markup=keys(p,u))
@@ -131,14 +133,17 @@ async def request(m:Message):
     if not await allowed(m): return
     if role(m.from_user.id)!='USER': return await m.answer('Requesters only.',reply_markup=menu_for(role(m.from_user.id)))
     session(m.from_user.id,'request'); await m.answer('Send exactly five lines in this order:\nWallet address\nAmount\nCoin\nNetwork\nReason\n\nExample:\n0xYOUR_ADDRESS\n250\nUSDT\nERC20\nMarketing expenses',reply_markup=entry_for('Address, amount, coin, network, reason'))
-@r.message(Command('history','myrequests','pending','approved'))
+@r.message(Command('history','myrequests','pending','approved','review','topay'))
 async def history(m:Message):
     if not await allowed(m): return
-    u=m.from_user.id; k=role(u); raw=m.text.strip(); head=raw.split()[0].split('@')[0].lower(); aliases={'history':'/history','my requests':'/myrequests','pending':'/pending','approved':'/approved','/history':'/history','/myrequests':'/myrequests','/pending':'/pending','/approved':'/approved'}; cmd=aliases.get(raw.lower(),aliases.get(head,head)); where=[]; args=[]
+    u=m.from_user.id; k=role(u); raw=m.text.strip(); head=raw.split()[0].split('@')[0].lower(); aliases={'history':'/history','my requests':'/myrequests','pending':'/pending','approved':'/approved','review':'/review','to pay':'/topay','/history':'/history','/myrequests':'/myrequests','/pending':'/pending','/approved':'/approved','/review':'/review','/topay':'/topay'}; cmd=aliases.get(raw.lower(),aliases.get(head,head)); where=[]; args=[]
     if k=='USER': where.append('owner=?'); args.append(u)
-    if k=='MANAGER': where.append("status IN ('APPROVED','PAID')")
-    if cmd=='/pending': where.append("status='PENDING'")
-    if cmd=='/approved': where.append("status='APPROVED'")
+    if k=='BOSS' and cmd=='/pending': where.append("status='PENDING'")
+    if k=='BOSS' and cmd=='/review': where.append("status='REVIEW'")
+    if k=='MANAGER' and cmd=='/topay': where.append("status IN ('PENDING','APPROVED')")
+    if k=='MANAGER' and cmd=='/approved': where.append("status='APPROVED'")
+    if cmd=='/pending' and k!='BOSS': where.append("status='PENDING'")
+    if cmd=='/approved' and k!='MANAGER': where.append("status='APPROVED'")
     rows=db.execute('SELECT * FROM requests'+(' WHERE '+' AND '.join(where) if where else '')+' ORDER BY id DESC LIMIT 20',args).fetchall()
     if not rows: return await m.answer('No matching requests.',reply_markup=menu_for(k))
     await m.answer('Showing up to 20 most recent matching requests.',reply_markup=menu_for(k))
@@ -240,9 +245,17 @@ async def callback(c:CallbackQuery):
             if changed: audit(i,u,'APPROVED')
         if not changed: return await c.answer('Already handled')
         await c.answer('Approved'); failed=await notify(get(i),[u,p['owner'],principal_id('MANAGER')])
-        if failed: await c.message.answer('Some notifications failed. The manager can open Approved.',reply_markup=menu_for(k))
+        if failed: await c.message.answer('Some notifications failed. The manager can open To pay.',reply_markup=menu_for(k))
         return
-    permitted=(a in ('reject','message') and k=='BOSS' and p['status']=='PENDING') or (a=='reply' and u==p['owner'] and p['status']=='PENDING') or (a=='paid' and k=='MANAGER' and p['status']=='APPROVED')
+    if a=='confirm' and k=='BOSS' and p['status']=='REVIEW':
+        with db:
+            changed=db.execute("UPDATE requests SET status='PAID' WHERE id=? AND status='REVIEW'",(i,)).rowcount
+            if changed: audit(i,u,'CONFIRMED')
+        if not changed: return await c.answer('Already handled')
+        await c.answer('Confirmed'); failed=await notify(get(i),[u,p['owner'],principal_id('MANAGER')])
+        if failed: await c.message.answer('Some notifications failed. The payment is confirmed.',reply_markup=menu_for(k))
+        return
+    permitted=(a in ('reject','message') and k=='BOSS' and p['status']=='PENDING') or (a=='reply' and u==p['owner'] and p['status']=='PENDING') or (a=='paid' and k=='MANAGER' and p['status'] in ('PENDING','APPROVED'))
     if not permitted: return await c.answer('Action unavailable',show_alert=True)
     prompts={'reject':('Enter the rejection reason.','Rejection reason'),'message':('Enter your message to the requester.','Message to requester'),'reply':('Enter your message to the approver.','Message to approver'),'paid':('Enter the transaction hash after verifying the transfer.','Transaction hash')}
     session(u,a,i); await c.answer(); await c.message.answer(f'Payment #{i}\n{prompts[a][0]}',reply_markup=entry_for(prompts[a][1]))
@@ -250,7 +263,7 @@ async def callback(c:CallbackQuery):
 async def input_text(m:Message):
     if not await allowed(m): return
     u=m.from_user.id; k=role(u); t=m.text.strip()
-    routes={'new request':request,'my requests':history,'history':history,'pending':history,'approved':history,'users':users_cmd,'add user':adduser_cmd,'remove user':removeuser_cmd,'cancel':cancel}
+    routes={'new request':request,'my requests':history,'history':history,'pending':history,'approved':history,'review':history,'to pay':history,'users':users_cmd,'add user':adduser_cmd,'remove user':removeuser_cmd,'cancel':cancel}
     if t.lower() in routes: return await routes[t.lower()](m)
     if t.startswith('/'): return await m.answer('Unknown command. Use the buttons below.',reply_markup=menu_for(k))
     s=db.execute('SELECT * FROM sessions WHERE actor=?',(u,)).fetchone()
@@ -269,8 +282,8 @@ async def input_text(m:Message):
         with db:
             i=db.execute('INSERT INTO requests(owner,address,amount,coin,network,reason) VALUES(?,?,?,?,?,?)',(u,address,amount,coin.upper(),network.upper(),reason)).lastrowid
             audit(i,u,'SUBMITTED'); clear(u)
-        failed=await notify(get(i),[u,principal_id('BOSS')])
-        await m.answer('Request saved. The approver was not notified; they can open Pending.' if failed else 'Request submitted. The approver has been notified.',reply_markup=menu_for(k))
+        failed=await notify(get(i),[u,principal_id('BOSS'),principal_id('MANAGER')])
+        await m.answer('Request saved. Someone was not notified. The approver can open Pending, and the manager can open To pay.' if failed else 'Request submitted. The approver and manager have been notified.',reply_markup=menu_for(k))
         return
     p=get(i)
     if not p: clear(u); return await m.answer('Request unavailable.',reply_markup=menu_for(k))
@@ -292,14 +305,18 @@ async def input_text(m:Message):
             try: await bot.send_message(p['owner'],f'Payment #{i} rejection reason: {t}')
             except Exception: logging.exception('Rejection reason delivery failed')
         return await m.answer('Request rejected.' if changed else 'Already handled.',reply_markup=menu_for(k))
-    if a=='paid' and k=='MANAGER' and p['status']=='APPROVED':
+    if a=='paid' and k=='MANAGER' and p['status'] in ('PENDING','APPROVED'):
         if len(t)>200 or any(x.isspace() for x in t): return await m.answer('Enter a transaction hash without spaces.',reply_markup=entry_for('Transaction hash'))
+        prior=p['status']; new_status='PAID' if prior=='APPROVED' else 'REVIEW'
         with db:
-            changed=db.execute("UPDATE requests SET status='PAID',tx=? WHERE id=? AND status='APPROVED'",(t,i)).rowcount
-            if changed: audit(i,u,'PAID',t)
+            changed=db.execute('UPDATE requests SET status=?,tx=? WHERE id=? AND status=?',(new_status,t,i,prior)).rowcount
+            if changed: audit(i,u,'PAID' if new_status=='PAID' else 'PAID_AHEAD',t)
             clear(u)
         if changed: await notify(get(i),[u,p['owner'],principal_id('BOSS')])
-        return await m.answer('Marked as paid.' if changed else 'Already handled.',reply_markup=menu_for(k))
+        if not changed: note='Already handled.'
+        elif new_status=='REVIEW': note='Marked as paid without approval. The approver can review it from Review.'
+        else: note='Marked as paid.'
+        return await m.answer(note,reply_markup=menu_for(k))
     clear(u); await m.answer('Action no longer available.',reply_markup=menu_for(k))
 @r.message()
 async def other(m:Message):
